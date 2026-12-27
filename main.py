@@ -1,919 +1,325 @@
+"""Slim AstrBot plugin for reverse image search (SauceNAO + AnimeTrace)."""
+
+from __future__ import annotations
+
 import asyncio
-import io
-import os
-import re
-import tempfile
-import time
-from typing import List
+import base64
+import json
 from pathlib import Path
-import httpx
-from PIL import Image, ImageDraw, ImageFont
+from typing import Any
+
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import Image as AstrImage, Nodes, Node, Plain
-from astrbot.api.star import Context, Star, register
-from .ImgRevSearcher.model import BaseSearchModel
+from astrbot.api.message_components import Image as AstrImage, Reply
+from astrbot.api.star import Context, Star
 
-ALL_ENGINES = [
-    "animetrace", "baidu", "bing", "copyseeker", "ehentai", "google", "saucenao", "tineye"
-]
+from .engines import (
+    WEB_VISUAL_SEARCH_HINT,
+    EngineResult,
+    ImageDownloadError,
+    ReverseSearchClient,
+)
 
-ENGINE_INFO = {
-    "animetrace": {"url": "https://www.animetrace.com/", "anime": True},
-    "baidu": {"url": "https://graph.baidu.com/", "anime": False},
-    "bing": {"url": "https://www.bing.com/images/search", "anime": False},
-    "copyseeker": {"url": "https://copyseeker.net/", "anime": False},
-    "ehentai": {"url": "https://e-hentai.org/", "anime": True},
-    "google": {"url": "https://lens.google.com/", "anime": False},
-    "saucenao": {"url": "https://saucenao.com/", "anime": True},
-    "tineye": {"url": "https://tineye.com/search/", "anime": False}
-}
-
-COLOR_THEME = {
-    "bg": (255, 255, 255),
-    "header_bg": (67, 99, 216),
-    "header_text": (255, 255, 255),
-    "table_header": (240, 242, 245),
-    "cell_bg_even": (250, 250, 252),
-    "cell_bg_odd": (255, 255, 255),
-    "border": (180, 185, 195),
-    "text": (50, 50, 50),
-    "url": (41, 98, 255),
-    "success": (76, 175, 80),
-    "fail": (244, 67, 54),
-    "shadow": (0, 0, 0, 30),
-    "hint": (100, 100, 100)
-}
-
-def is_image_url(text: str) -> bool:
-    """
-    判断文本是否为图片URL（http开头，常见图片扩展名结尾）
-
-    参数:
-        text (str): 待检测文本
-
-    返回:
-        bool: 是图片则True，否则False
-
-    异常:
-        无
-    """
-    return bool(re.match(r"^https://.*\.(jpg|jpeg|png|gif|webp|bmp)$", text, re.IGNORECASE))
-
-def split_text_by_length(text: str, max_length: int = 4000) -> List[str]:
-    """
-    按最大长度将长文本智能断行拆分，优先按50连字符切分
-
-    参数:
-        text (str): 待分割文本
-        max_length (int): 每段最大长度
-
-    返回:
-        List[str]: 拆分碎片
-
-    异常:
-        无
-    """
-    if len(text) <= max_length:
-        return [text]
-    separator = "-" * 50
-    result = []
-    while text:
-        if len(text) <= max_length:
-            result.append(text)
-            break
-        cut_index = max_length
-        separator_index = text.rfind(separator, 0, max_length)
-        if separator_index != -1 and separator_index > max_length // 2:
-            cut_index = separator_index + len(separator)
-        result.append(text[:cut_index])
-        text = text[cut_index:]
-    return result
-
-def get_img_urls(message) -> str:
-    """
-    从消息对象中提取第一张图片的URL
-
-    参数:
-        message: 消息体对象，可含message或raw_message属性
-
-    返回:
-        str: 图片URL，如果没有找到则返回空字符串
-
-    异常:
-        无
-    """
-    raw_message = getattr(message, 'raw_message', '')
-    if isinstance(raw_message, dict) and "message" in raw_message:
-        raw_message_str = str(raw_message.get("message", []))
-        image_match = re.search(r"'type':\s*'image'.*?'url':\s*'([^']+)'", raw_message_str)
-        if image_match:
-            return image_match.group(1)
-        file_match = re.search(r"'type':\s*'file'.*?'file':\s*'([^']+)'", raw_message_str)
-        if file_match:
-            filename = file_match.group(1)
-            IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff'}
-            if os.path.splitext(filename.lower())[1] in IMAGE_EXTS:
-                for component in getattr(message, 'message', []):
-                    component_str = str(component)
-                    if "type='File'" in component_str:
-                        url_match = re.search(r"url='([^']+)'", component_str)
-                        if url_match:
-                            return url_match.group(1)
-    for component in getattr(message, 'message', []):
-        component_str = str(component)
-        if "type='Image'" in component_str:
-            url_match = re.search(r"url='([^']+)'", component_str)
-            if url_match:
-                return url_match.group(1)
-    return ""
-
-def get_message_text(message) -> str:
-    """
-    提取消息对象中的文本内容（忽略图片和其他非文本消息段落）
-
-    参数:
-        message: 消息体对象
-
-    返回:
-        str: 提取到的文本内容（去首尾空格）
-
-    异常:
-        无
-    """
-    raw_message = getattr(message, 'raw_message', '')
-    if isinstance(raw_message, str):
-        return raw_message.strip()
-    elif isinstance(raw_message, dict) and "message" in raw_message:
-        texts = [
-            msg_part.get("data", {}).get("text", "")
-            for msg_part in raw_message.get("message", [])
-            if msg_part.get("type") == "text"
-        ]
-        return " ".join(texts).strip()
-    return ''
+UNSUPPORTED_WEB_ENGINES = {"google", "lens", "bing", "baidu", "tineye", "ehentai", "eh", "copyseeker"}
 
 
-@register("astrbot_plugin_img_rev_searcher", "drdon1234", "以图搜图，找出处", "3.4")
 class ImgRevSearcherPlugin(Star):
-    """
-    以图搜图插件主类
+    """精简以图搜图插件（v4.0.0：SauceNAO + AnimeTrace）。"""
 
-    实现图片及文本消息的识别、搜索入口流程控制与结果发送
-    """
-
-    def __init__(self, context: Context, config: dict):
-        """
-        初始化插件实例及配置
-
-        参数:
-            context: 机器人上下文对象
-            config: 配置字典
-
-        变量:
-            client: HTTP异步客户端
-            user_states: 用户状态字典
-            cleanup_task: 用户超时定时清理协程
-            available_engines: 实际启用的引擎列表
-            search_params_timeout: 等待搜索参数的超时时间（秒）
-            text_confirm_timeout: 等待文本格式确认的超时时间（秒）
-            search_model: 搜索执行模型
-            state_handlers: 状态处理器方法字典
-
-        返回:
-            无
-
-        异常:
-            无
-        """
+    def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
-        self.client = httpx.AsyncClient()
-        self.user_states = {}
-        self.cleanup_task = asyncio.create_task(self.cleanup_loop())
-        available_apis_config = config.get("available_apis", {})
-        self.available_engines = [e for e in ALL_ENGINES if available_apis_config.get(e, True)]
-        timeout_settings = config.get("timeout_settings", {})
-        self.search_params_timeout = timeout_settings.get("search_params_timeout", 30)
-        self.text_confirm_timeout = timeout_settings.get("text_confirm_timeout", 30)
-        keyword_config = config.get("keyword", {})
-        trigger_keywords = keyword_config.get("trigger_keywords", ["以图搜图"])
-        # 确保触发关键词是列表格式，如果为空或无效则使用默认值
-        if isinstance(trigger_keywords, list) and trigger_keywords:
-            self.trigger_keywords = [kw.strip() for kw in trigger_keywords if kw and kw.strip()]
-        else:
-            self.trigger_keywords = ["以图搜图"]
-        self.auto_send_text_results = config.get("auto_send_text_results", False)
-        engine_keywords_config = keyword_config.get("engine_keywords", {})
-        self.engine_keywords = {}
-        for engine in ALL_ENGINES:
-            keyword = engine_keywords_config.get(engine)
-            if keyword and keyword.strip():
-                self.engine_keywords[keyword.strip().lower()] = engine
-        self.search_model = BaseSearchModel(
-            proxies=config.get("proxies", ""),
-            timeout=60,
-            default_params=config.get("default_params", {}),
-            default_cookies=config.get("default_cookies", {}),
-            auto_google_config=config.get("auto_google_cookie", {})
+        self.config: dict[str, Any] = config if config is not None else {}
+        self._enable_saucenao = True
+        self._enable_animetrace = True
+        self._default_engine = "all"
+        self._client = self._build_client()
+
+    def _build_client(self) -> ReverseSearchClient:
+        cfg = self.config
+        # Backward-compatible read fallback for legacy nested configs
+        saucenao_legacy = (cfg.get("default_params") or {}).get("saucenao") or {}
+        animetrace_legacy = (cfg.get("default_params") or {}).get("animetrace") or {}
+        avail_legacy = cfg.get("available_apis") or {}
+
+        proxy = str(cfg.get("proxy") or cfg.get("proxies") or "").strip()
+        api_key = str(cfg.get("saucenao_api_key") or saucenao_legacy.get("api_key") or "").strip()
+
+        self._enable_saucenao = bool(cfg.get("enable_saucenao", avail_legacy.get("saucenao", True)))
+        self._enable_animetrace = bool(cfg.get("enable_animetrace", avail_legacy.get("animetrace", True)))
+        default_engine = str(cfg.get("default_engine", "all") or "all").strip().lower()
+        self._default_engine = default_engine if default_engine in {"all", "saucenao", "animetrace"} else "all"
+
+        def _to_int(val: Any, default: int) -> int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        return ReverseSearchClient(
+            proxy=proxy,
+            timeout=float(_to_int(cfg.get("timeout", 25), 25)),
+            saucenao_api_key=api_key,
+            saucenao_numres=_to_int(cfg.get("saucenao_numres", saucenao_legacy.get("numres", 5)), 5),
+            saucenao_minsim=_to_int(cfg.get("saucenao_minsim", saucenao_legacy.get("minsim", 30)), 30),
+            saucenao_hide=_to_int(cfg.get("saucenao_hide", saucenao_legacy.get("hide", 3)), 3),
+            animetrace_model=str(
+                cfg.get("animetrace_model") or animetrace_legacy.get("model") or "full_game_model_kira"
+            ),
+            animetrace_is_multi=_to_int(
+                cfg.get("animetrace_is_multi", animetrace_legacy.get("is_multi", 0)), 0
+            ),
+            animetrace_ai_detect=_to_int(
+                cfg.get("animetrace_ai_detect", animetrace_legacy.get("ai_detect", 1)), 1
+            ),
         )
-        self.state_handlers = {
-            "waiting_text_confirm": self._handle_waiting_text_confirm,
-            "waiting_engine": self._handle_waiting_engine,
-            "waiting_both": self._handle_waiting_both,
-            "waiting_image": self._handle_waiting_image,
-        }
 
-    async def cleanup_loop(self):
-        """
-        定时清理超时无响应的用户状态数据
+    async def terminate(self) -> None:
+        if self._client is not None:
+            await self._client.close()
 
-        异常:
-            无（彻底失效的用户会被字典剔除）
-        """
-        while True:
-            await asyncio.sleep(600)
-            now = time.time()
-            to_delete = [
-                user_id for user_id, state in list(self.user_states.items())
-                if now - state['timestamp'] > self.search_params_timeout
-            ]
-            for user_id in to_delete:
-                del self.user_states[user_id]
+    @staticmethod
+    def _find_image_components(event: AstrMessageEvent) -> list[AstrImage]:
+        images: list[AstrImage] = []
+        for comp in event.get_messages():
+            if isinstance(comp, AstrImage):
+                images.append(comp)
+            elif isinstance(comp, Reply) and isinstance(comp.chain, list):
+                for sub in comp.chain:
+                    if isinstance(sub, AstrImage):
+                        images.append(sub)
+        return images
 
-    async def terminate(self):
-        """
-        插件关闭时收尾操作：关闭http连接与定时清理任务
+    async def _resolve_image_bytes(
+        self,
+        *,
+        event: AstrMessageEvent | None = None,
+        image_url: str = "",
+    ) -> tuple[bytes | None, str]:
+        """Resolve image bytes from explicit URL or event Image/Reply components."""
+        target_url = (image_url or "").strip()
+        if target_url:
+            data = await self._client.download_image(target_url)
+            return data, target_url
 
-        异常:
-            无
-        """
-        await self.client.aclose()
-        if hasattr(self, 'cleanup_task'):
-            self.cleanup_task.cancel()
+        if event is None:
+            return None, ""
 
-    async def _download_img(self, url: str):
-        """
-        异步下载图片数据，转为BytesIO对象
+        for img in self._find_image_components(event):
+            for candidate in (getattr(img, "url", ""), getattr(img, "file", "")):
+                if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+                    data = await self._client.download_image(candidate)
+                    return data, candidate
+                if isinstance(candidate, str) and candidate.startswith("base64://"):
+                    try:
+                        return base64.b64decode(candidate[9:]), "base64"
+                    except Exception as exc:  # noqa: BLE001
+                        raise ImageDownloadError(f"解析 base64 图片失败: {exc}") from exc
+                if isinstance(candidate, str) and candidate:
+                    p = Path(candidate)
+                    if p.is_file():
+                        return await asyncio.to_thread(p.read_bytes), str(p)
+            # Fallback to AstrBot component resolver
+            try:
+                b64 = await img.convert_to_base64()
+                return base64.b64decode(b64), "component"
+            except Exception as exc:  # noqa: BLE001
+                raise ImageDownloadError(f"读取消息图片失败: {exc}") from exc
 
-        参数:
-            url (str): 图片URL
+        return None, ""
 
-        返回:
-            io.BytesIO or None: 成功则为图片数据流，否则None
+    @staticmethod
+    def _parse_command(message_str: str) -> tuple[str, str, str]:
+        """Parse /搜图 [engine] [url] returning (engine, url, unsupported_note)."""
+        tokens = (message_str or "").strip().split()
+        if tokens and tokens[0].lstrip("/").lower() in {"搜图", "以图搜图", "imgsearch"}:
+            tokens = tokens[1:]
 
-        异常:
-            网络异常会吞掉，返回None
-        """
-        try:
-            r = await self.client.get(url, timeout=15)
-            if r.status_code == 200:
-                return io.BytesIO(r.content)
-        except Exception:
-            pass
-        return None
+        engine = ""
+        url = ""
+        unsupported = ""
+        for tok in tokens:
+            low = tok.lower()
+            if tok.startswith(("http://", "https://")):
+                url = tok
+            elif low in {"all", "both", "全部"}:
+                engine = "all"
+            elif low in {"saucenao", "sauce", "s"}:
+                engine = "saucenao"
+            elif low in {"animetrace", "anime", "trace", "a"}:
+                engine = "animetrace"
+            elif low in UNSUPPORTED_WEB_ENGINES:
+                unsupported = low
+        return engine, url, unsupported
 
-    async def get_imgs(self, img_urls: List[str]) -> List[io.BytesIO]:
-        """
-        批量并发下载多张图片
+    def _select_engines(self, requested: str) -> list[str]:
+        choice = (requested or self._default_engine or "all").lower()
+        selected: list[str] = []
+        if choice in {"all", "saucenao"} and self._enable_saucenao:
+            selected.append("saucenao")
+        if choice in {"all", "animetrace"} and self._enable_animetrace:
+            selected.append("animetrace")
+        return selected
 
-        参数:
-            img_urls (List[str]): 目标URL列表
-
-        返回:
-            List[io.BytesIO]: 所有获取成功的图片流集合
-
-        异常:
-            无
-        """
-        if not img_urls:
+    async def _run_engines(
+        self,
+        engines: list[str],
+        *,
+        image_bytes: bytes | None = None,
+        image_url: str | None = None,
+    ) -> list[EngineResult]:
+        tasks = []
+        for eng in engines:
+            if eng == "saucenao":
+                tasks.append(
+                    self._client.search_saucenao(image_bytes=image_bytes, image_url=image_url)
+                )
+            elif eng == "animetrace":
+                tasks.append(
+                    self._client.search_animetrace(image_bytes=image_bytes, image_url=image_url)
+                )
+        if not tasks:
             return []
-        imgs = await asyncio.gather(*[self._download_img(url) for url in img_urls])
-        return [img for img in imgs if img is not None]
+        return list(await asyncio.gather(*tasks))
 
-    async def _send_image(self, event: AstrMessageEvent, content: bytes):
-        """
-        以临时文件方式向目标事件发送图片消息
+    @staticmethod
+    def _format_results(results: list[EngineResult]) -> str:
+        sections: list[str] = []
+        any_match = False
 
-        参数:
-            event: 事件对象
-            content: 图片二进制内容
+        for res in results:
+            if res.engine == "saucenao":
+                if res.status == "ok":
+                    any_match = True
+                    lines = ["🔎 [SauceNAO 结果]"]
+                    for idx, item in enumerate(res.items[:3], 1):
+                        lines.append(
+                            f"{idx}. 相似度 {item['similarity']:.1f}% | "
+                            f"{item.get('title') or '无标题'}"
+                        )
+                        if item.get("author"):
+                            lines.append(f"   画师：{item['author']}")
+                        if item.get("url"):
+                            lines.append(f"   链接：{item['url']}")
+                    rem_short = res.meta.get("short_remaining")
+                    rem_long = res.meta.get("long_remaining")
+                    if rem_short is not None or rem_long is not None:
+                        lines.append(f"   (剩余配额: 30s={rem_short}, 24h={rem_long})")
+                    sections.append("\n".join(lines))
+                else:
+                    sections.append(f"⚠️ [SauceNAO] {res.message}")
 
-        返回:
-            yield消息发送结果
+            elif res.engine == "animetrace":
+                if res.status == "ok":
+                    any_match = True
+                    ai_flag = "是" if res.meta.get("ai_generated") else "否"
+                    lines = [f"🎭 [AnimeTrace 识别结果] (AI生成: {ai_flag})"]
+                    for idx, item in enumerate(res.items[:5], 1):
+                        lines.append(
+                            f"{idx}. 角色：{item.get('character') or '未知'} | "
+                            f"作品：{item.get('work') or '未知'}"
+                        )
+                    sections.append("\n".join(lines))
+                else:
+                    sections.append(f"⚠️ [AnimeTrace] {res.message}")
 
-        异常:
-            无
-        """
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as temp_file:
-            temp_file.write(content)
-            temp_file_path = temp_file.name
+        if not any_match:
+            sections.append(f"💡 {WEB_VISUAL_SEARCH_HINT}")
+        return "\n\n".join(sections)
+
+    @filter.command("搜图", alias={"以图搜图", "imgsearch"})
+    async def cmd_reverse_search(self, event: AstrMessageEvent):
+        """以图搜图指令：/搜图 [saucenao|animetrace|all] [图片URL]（可附带或回复图片）"""
+        req_engine, text_url, unsupported = self._parse_command(event.get_message_str())
+        if unsupported:
+            yield event.plain_result(
+                f"ℹ️ 暂不支持内置 {unsupported} 爬虫引擎。\n{WEB_VISUAL_SEARCH_HINT}"
+            )
+            return
+
+        engines = self._select_engines(req_engine)
+        if not engines:
+            yield event.plain_result("当前未启用任何搜图引擎，请在插件配置中启用 SauceNAO 或 AnimeTrace。")
+            return
+
         try:
-            yield event.chain_result([AstrImage.fromFileSystem(temp_file_path)])
-        finally:
-            if os.path.exists(temp_file_path):
-                os.unlink(temp_file_path)
-
-    async def _send_engine_intro(self, event: AstrMessageEvent):
-        """
-        绘制并发送引擎表格介绍图片，便于用户首次选择
-
-        参数:
-            event: 事件对象
-
-        返回:
-            yield发送图片
-
-        异常:
-            无
-        """
-        def create_engine_intro_image():
-            width = 1000
-            cell_height = 50
-            header_height = 60
-            title_height = 70
-            table_height = header_height + cell_height * len(self.available_engines)
-            height = title_height + table_height + 25
-            border_width = 2
-            
-            def rounded_rectangle(draw, xy, radius, fill=None, outline=None, width=1):
-                x1, y1, x2, y2 = xy
-                diameter = 2 * radius
-                draw.rectangle([x1 + radius, y1, x2 - radius, y2], fill=fill, outline=outline, width=width)
-                draw.rectangle([x1, y1 + radius, x2, y2 - radius], fill=fill, outline=outline, width=width)
-                draw.pieslice([x1, y1, x1 + diameter, y1 + diameter], 180, 270, fill=fill, outline=outline, width=width)
-                draw.pieslice([x2 - diameter, y1, x2, y1 + diameter], 270, 360, fill=fill, outline=outline, width=width)
-                draw.pieslice([x1, y2 - diameter, x1 + diameter, y2], 90, 180, fill=fill, outline=outline, width=width)
-                draw.pieslice([x2 - diameter, y2 - diameter, x2, y2], 0, 90, fill=fill, outline=outline, width=width)
-
-            img = Image.new('RGB', (width, height), COLOR_THEME["bg"])
-            draw = ImageDraw.Draw(img)
-            workspace_root = Path(__file__).parent
-            try:
-                font_path = str(workspace_root / "ImgRevSearcher/resource/font/arialuni.ttf")
-                title_font = ImageFont.truetype(font_path, 24)
-                header_font = ImageFont.truetype(font_path, 18)
-                body_font = ImageFont.truetype(font_path, 16)
-            except Exception:
-                title_font = ImageFont.load_default()
-                header_font = ImageFont.load_default()
-                body_font = ImageFont.load_default()
-            rounded_rectangle(draw, [20, 15, width - 20, title_height - 5], 10, fill=COLOR_THEME["header_bg"])
-            title = "可用搜索引擎"
-            title_width = draw.textlength(title, font=title_font) if hasattr(draw, 'textlength') else title_font.getsize(title)[0]
-            title_x = (width - title_width) // 2
-            draw.text((title_x, 25), title, font=title_font, fill=COLOR_THEME["header_text"])
-            table_x = 20
-            table_width = width - 40
-            col_widths = [int(table_width * 0.15), int(table_width * 0.40), int(table_width * 0.20), int(table_width * 0.25)]
-            table_y = title_height + 10
-            table_bottom = table_y + header_height + cell_height * len(self.available_engines)
-            draw.rectangle([table_x, table_y, table_x + sum(col_widths), table_y + header_height], fill=COLOR_THEME["table_header"])
-            y = table_y + header_height
-            for idx, engine in enumerate(self.available_engines):
-                if engine not in ENGINE_INFO:
-                    continue
-                row_bg = COLOR_THEME["cell_bg_even"] if idx % 2 == 0 else COLOR_THEME["cell_bg_odd"]
-                draw.rectangle([table_x, y, table_x + sum(col_widths), y + cell_height], fill=row_bg)
-                y += cell_height
-            headers = ["引擎", "网址", "二次元图片专用", "关键词"]
-            x = table_x
-            for i, header in enumerate(headers):
-                text_width = draw.textlength(header, font=header_font) if hasattr(draw, 'textlength') else header_font.getsize(header)[0]
-                text_x = x + (col_widths[i] - text_width) // 2
-                draw.text((text_x, table_y + (header_height - 18) // 2), header, font=header_font, fill=COLOR_THEME["text"])
-                x += col_widths[i]
-            y = table_y + header_height
-            for idx, engine in enumerate(self.available_engines):
-                if engine not in ENGINE_INFO:
-                    continue
-                info = ENGINE_INFO[engine]
-                x = table_x
-                draw.text((x + 15, y + (cell_height - 16) // 2), engine, font=body_font, fill=COLOR_THEME["text"])
-                x += col_widths[0]
-                draw.text((x + 15, y + (cell_height - 16) // 2), info["url"], font=body_font, fill=COLOR_THEME["url"])
-                x += col_widths[1]
-                mark = "✓" if info["anime"] else "✗"
-                mark_color = COLOR_THEME["success"] if info["anime"] else COLOR_THEME["fail"]
-                mark_width = draw.textlength(mark, font=header_font) if hasattr(draw, 'textlength') else header_font.getsize(mark)[0]
-                draw.text((x + (col_widths[2] - mark_width) // 2, y + (cell_height - 18) // 2), mark, font=header_font, fill=mark_color)
-                x += col_widths[2]
-                keyword = engine
-                for custom_keyword, engine_name in self.engine_keywords.items():
-                    if engine_name == engine:
-                        keyword = custom_keyword
-                        break
-                draw.text((x + 15, y + (cell_height - 16) // 2), keyword, font=body_font, fill=COLOR_THEME["hint"])
-                y += cell_height
-            draw.rectangle([table_x, table_y, table_x + sum(col_widths), table_bottom], outline=COLOR_THEME["border"], width=border_width)
-            for i in range(1, len(self.available_engines) + 1):
-                line_y = table_y + header_height + cell_height * i
-                if i < len(self.available_engines):
-                    draw.line([(table_x, line_y), (table_x + sum(col_widths), line_y)], fill=COLOR_THEME["border"], width=border_width)
-            draw.line([(table_x, table_y + header_height), (table_x + sum(col_widths), table_y + header_height)], fill=COLOR_THEME["border"], width=border_width)
-            col_x = table_x
-            for i in range(len(col_widths) - 1):
-                col_x += col_widths[i]
-                draw.line([(col_x, table_y), (col_x, table_bottom)], fill=COLOR_THEME["border"], width=border_width)
-            output = io.BytesIO()
-            img.save(output, format="JPEG", quality=85)
-            output.seek(0)
-            return output.getvalue()
-        
-        img_bytes = await asyncio.to_thread(create_engine_intro_image)
-        async for result in self._send_image(event, img_bytes):
-                yield result
-
-    async def _perform_search(self, event: AstrMessageEvent, engine: str, img_buffer: io.BytesIO):
-        """
-        调用模型执行图片反向搜索（含异常提示图渲染）
-
-        参数:
-            event: 消息事件对象
-            engine: 引擎名称
-            img_buffer: 图片二进制流
-
-        返回:
-            yield图片/提示
-
-        异常:
-            出错时生成错误提示图片
-        """
-        file_bytes = img_buffer.getvalue()
-        result_text = await self.search_model.search(api=engine, file=file_bytes)
-        if result_text is None:
-            yield event.plain_result("未找到相关结果")
+            image_bytes, source_desc = await self._resolve_image_bytes(
+                event=event, image_url=text_url
+            )
+        except ImageDownloadError as exc:
+            yield event.plain_result(f"❌ 图片获取失败：{exc}")
             return
-        img_buffer.seek(0)
-        
-        def process_image():
-            try:
-                source_image = Image.open(img_buffer)
-                result_img = self.search_model.draw_results(engine, result_text, source_image)
-            except Exception as e:
-                result_img = self.search_model.draw_error(engine, str(e))
-            output = io.BytesIO()
-            result_img.save(output, format="JPEG", quality=85)
-            output.seek(0)
-            return output.getvalue()
-        
-        img_bytes = await asyncio.to_thread(process_image)
-        async for result in self._send_image(event, img_bytes):
-                yield result
-        if self.auto_send_text_results:
-            text_parts = split_text_by_length(result_text)
-            sender_name = "图片搜索bot"
-            sender_id = event.get_self_id()
-            try:
-                sender_id = int(sender_id)
-            except Exception:
-                pass
-            for i, part in enumerate(text_parts):
-                node = Node(
-                    name=sender_name,
-                    uin=sender_id,
-                    content=[Plain(f"[  搜索结果 {i + 1} / {len(text_parts)}  ]\n\n{part}")]
-                )
-                nodes = Nodes([node])
-                try:
-                    await event.send(event.chain_result([nodes]))
-                except Exception as e:
-                    yield event.plain_result(f"发送搜索结果失败: {str(e)}")
-        else:
-            yield event.plain_result(f"需要文本格式的结果吗？回复\"是\"以获取，{self.text_confirm_timeout}秒内有效")
-            user_id = event.get_sender_id()
-            self.user_states[user_id] = {
-                "step": "waiting_text_confirm",
-                "timestamp": time.time(),
-                "result_text": result_text
-            }
 
-    async def _send_engine_prompt(self, event: AstrMessageEvent, state: dict):
-        """
-        按状态发送引擎选择或图片上传提示
-
-        参数:
-            event: 当前事件
-            state: 用户状态
-
-        返回:
-            yield文本或图片提示
-
-        异常:
-            无
-        """
-        if not self.available_engines:
-            yield event.plain_result("当前没有可用的搜索引擎，请联系管理员在配置中启用至少一个引擎")
+        if image_bytes is None:
+            yield event.plain_result(
+                "用法：/搜图 [saucenao|animetrace|all] [图片URL]\n"
+                "请在消息中附带图片、回复一张图片，或直接附上图片 URL。\n"
+                f"提示：{WEB_VISUAL_SEARCH_HINT}"
+            )
             return
-        example_engine = self.available_engines[0]
-        if not state.get('engine'):
-            async for result in self._send_engine_intro(event):
-                yield result
-        if state.get('preloaded_img'):
-            yield event.plain_result(f"图片已接收，请选择引擎（回复引擎名或关键词，如 {example_engine} 或 a），{self.search_params_timeout}秒内有效")
-        elif state.get('engine'):
-            yield event.plain_result(f"已选择引擎: {state['engine']}，请发送图片或图片URL，{self.search_params_timeout}秒内有效")
-        else:
-            yield event.plain_result(f"请选择引擎（回复引擎名或关键词，如 {example_engine} 或 a）并发送图片，{self.search_params_timeout}秒内有效")
 
-    async def _handle_timeout(self, event: AstrMessageEvent, user_id: str):
+        logger.info("img_rev_searcher running engines=%s source=%s", engines, source_desc)
+        results = await self._run_engines(engines, image_bytes=image_bytes)
+        yield event.plain_result(self._format_results(results))
+
+    @filter.llm_tool(name="reverse_image_search")
+    async def reverse_image_search(
+        self,
+        event: AstrMessageEvent,
+        image_url: str = "",
+        engine: str = "all",
+    ) -> str:
+        """使用 SauceNAO 与 AnimeTrace 对图片执行异步以图搜图（查找插画出处或动漫角色）。
+
+        若未传入 image_url，将自动提取当前消息或引用消息中的图片。
+        注意：通用网页视觉检索（Google Lens / 必应 / 百度识图）请使用 Playwright MCP。
+
+        Args:
+            image_url(string): 可选图片直链 URL；留空时自动读取用户消息或引用消息中的图片。
+            engine(string): 引擎选择，可选 all、saucenao、animetrace，默认 all。
         """
-        响应超时操作，移除用户状态并提示取消
+        low_engine = (engine or "all").strip().lower()
+        if low_engine in UNSUPPORTED_WEB_ENGINES:
+            return json.dumps(
+                {
+                    "status": "unsupported_engine",
+                    "engine": low_engine,
+                    "message": WEB_VISUAL_SEARCH_HINT,
+                    "fallback_tool": "browser_navigate",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
 
-        参数:
-            event: 消息事件
-            user_id: 目标用户ID
+        engines = self._select_engines(low_engine)
+        if not engines:
+            return json.dumps(
+                {"status": "error", "message": "未启用任何搜图引擎。"},
+                ensure_ascii=False,
+            )
 
-        返回:
-            yield文本提示
+        try:
+            image_bytes, _ = await self._resolve_image_bytes(
+                event=event, image_url=image_url
+            )
+        except ImageDownloadError as exc:
+            return json.dumps(
+                {"status": "download_error", "message": str(exc)},
+                ensure_ascii=False,
+            )
 
-        异常:
-            无
-        """
-        yield event.plain_result("等待超时，操作取消")
-        if user_id in self.user_states:
-            del self.user_states[user_id]
-        event.stop_event()
+        if image_bytes is None:
+            return json.dumps(
+                {
+                    "status": "missing_image",
+                    "message": "未在参数或当前消息中找到可搜索的图片。",
+                },
+                ensure_ascii=False,
+            )
 
-    def _get_engine_by_name(self, engine_name: str) -> str:
-        """
-        根据引擎名称或关键词获取实际的引擎标识符
-        
-        参数:
-            engine_name: 引擎名称或关键词
-            
-        返回:
-            str: 实际的引擎标识符，如果未找到则返回原名称
-        """
-        engine_name_lower = engine_name.lower()
-        if engine_name_lower in self.engine_keywords:
-            return self.engine_keywords[engine_name_lower]
-        return engine_name
-
-    def _clear_waiting_states_before_search(self, user_id: str):
-        """
-        在执行搜索前清除用户等待状态
-        
-        参数:
-            user_id: 用户ID
-
-        返回:
-            无
-
-        异常:
-            无
-        """
-        if user_id in self.user_states:
-            del self.user_states[user_id]
-
-    async def _handle_waiting_text_confirm(self, event: AstrMessageEvent, state: dict, user_id: str):
-        """
-        等待用户是否主动获取文本格式结果
-
-        参数:
-            event: 事件对象
-            state: 用户状态
-            user_id: 用户ID
-
-        返回:
-            yield文本消息
-
-        异常:
-            无
-        """
-        message_text = get_message_text(event.message_obj)
-        if time.time() - state["timestamp"] > self.text_confirm_timeout:
-            del self.user_states[user_id]
-            event.stop_event()
-            return
-        elif message_text.strip().lower() == "是":
-            text_parts = split_text_by_length(state["result_text"])
-            sender_name = "图片搜索bot"
-            sender_id = event.get_self_id()
-            try:
-                sender_id = int(sender_id)
-            except Exception:
-                pass
-            for i, part in enumerate(text_parts):
-                node = Node(
-                    name=sender_name,
-                    uin=sender_id,
-                    content=[Plain(f"[  搜索结果 {i + 1} / {len(text_parts)}  ]\n\n{part}")]
-                )
-                nodes = Nodes([node])
-                try:
-                    await event.send(event.chain_result([nodes]))
-                except Exception as e:
-                    yield event.plain_result(f"发送搜索结果失败: {str(e)}")
-            del self.user_states[user_id]
-            event.stop_event()
-
-    async def _handle_waiting_engine(self, event: AstrMessageEvent, state: dict, user_id: str):
-        """
-        用户需要提供引擎名时的处理器
-
-        参数:
-            event: 消息事件
-            state: 用户状态
-            user_id: 用户ID
-
-        返回:
-            yield流程消息
-
-        异常:
-            输入错误会触发二次确认，超两次重试直接取消
-        """
-        example_engine = self.available_engines[0]
-        message_text = get_message_text(event.message_obj).lower()
-        if not message_text:
-            yield event.plain_result(f"请回复有效的引擎名（如{example_engine}）")
-            state["timestamp"] = time.time()
-            event.stop_event()
-            return
-        actual_engine = self._get_engine_by_name(message_text)
-        if actual_engine in self.available_engines:
-            state["engine"] = actual_engine
-            if state.get("preloaded_img"):
-                self._clear_waiting_states_before_search(user_id)
-                try:
-                    async for result in self._perform_search(event, state["engine"], state["preloaded_img"]):
-                        yield result
-                except Exception:
-                    yield event.plain_result("搜索失败，请重试")
-            else:
-                state["step"] = "waiting_image"
-                state["timestamp"] = time.time()
-                yield event.plain_result(f"已选择引擎: {message_text}，请在{self.search_params_timeout}秒内发送一张图片，我会进行搜索")
-        else:
-            if actual_engine in ALL_ENGINES and actual_engine not in self.available_engines:
-                yield event.plain_result(f"引擎 '{message_text}' 已被禁用，请联系管理员在配置中启用或选择其他引擎（如{example_engine}）")
-                state["timestamp"] = time.time()
-                async for result in self._send_engine_prompt(event, state):
-                    yield result
-            else:
-                state.setdefault("invalid_attempts", 0)
-                state["invalid_attempts"] += 1
-                if state["invalid_attempts"] >= 2:
-                    yield event.plain_result("连续两次输入错误的引擎名，已取消操作")
-                    del self.user_states[user_id]
-                else:
-                    yield event.plain_result(f"引擎 '{message_text}' 不存在，请回复有效的引擎名（如{example_engine}）")
-                    state["timestamp"] = time.time()
-                    async for result in self._send_engine_prompt(event, state):
-                        yield result
-        event.stop_event()
-
-    async def _handle_waiting_both(self, event, state, user_id):
-        """
-        等待用户同时给出引擎与图片输入的处理逻辑
-
-        参数:
-            event: 事件对象
-            state: 用户状态
-            user_id: 用户ID
-
-        返回:
-            yield文本提示/搜索结果
-
-        异常:
-            无
-        """
-        example_engine = self.available_engines[0] if self.available_engines else None
-        message_text = get_message_text(event.message_obj).lower()
-        img_urls = get_img_urls(event.message_obj)
-        updated = False
-        if message_text and not state.get('engine'):
-            actual_engine = self._get_engine_by_name(message_text)
-            if actual_engine in self.available_engines:
-                state["engine"] = actual_engine
-                updated = True
-            elif actual_engine in ALL_ENGINES:
-                yield event.plain_result(
-                    f"引擎 '{message_text}' 已被禁用，请联系管理员在配置中启用或选择其他引擎（如{example_engine}）"
-                )
-                async for result in self._send_engine_prompt(event, state):
-                    yield result
-                event.stop_event()
-                return
-            elif not is_image_url(message_text):
-                state.setdefault("invalid_attempts", 0)
-                state["invalid_attempts"] += 1
-                if state["invalid_attempts"] >= 2:
-                    yield event.plain_result("连续两次输入错误的引擎名，已取消操作")
-                    del self.user_states[user_id]
-                    event.stop_event()
-                    return
-                else:
-                    yield event.plain_result(
-                        f"引擎 '{message_text}' 不存在，请回复有效的引擎名（如{example_engine}）"
-                    )
-                    async for result in self._send_engine_prompt(event, state):
-                        yield result
-                    event.stop_event()
-                    return
-        img_buffer = None
-        if img_urls:
-            img_buffer = await self._download_img(img_urls)
-        elif is_image_url(message_text):
-            img_buffer = await self._download_img(message_text)
-        if img_buffer and not state.get('preloaded_img'):
-            state["preloaded_img"] = img_buffer
-            updated = True
-        if state.get("engine") and state.get("preloaded_img"):
-            self._clear_waiting_states_before_search(user_id)
-            try:
-                async for result in self._perform_search(event, state["engine"], state["preloaded_img"]):
-                    yield result
-            except Exception:
-                yield event.plain_result("搜索失败，请重试")
-            event.stop_event()
-            return
-        if updated:
-            state["timestamp"] = time.time()
-            async for result in self._send_engine_prompt(event, state):
-                yield result
-            event.stop_event()
-            return
-        state["timestamp"] = time.time()
-        if not state.get('engine') and not state.get('preloaded_img'):
-            yield event.plain_result(f"请提供引擎名（如{example_engine}）和图片")
-        elif not state.get('engine'):
-            yield event.plain_result(f"请提供引擎名（如{example_engine}）")
-        elif not state.get('preloaded_img'):
-            yield event.plain_result("请提供图片")
-        event.stop_event()
-
-    async def _handle_waiting_image(self, event: AstrMessageEvent, state: dict, user_id: str):
-        """
-        处理仅等待图片输入的用户状态
-
-        参数:
-            event: 消息事件
-            state: 用户状态
-            user_id: 用户ID
-
-        返回:
-            yield消息
-
-        异常:
-            无
-        """
-        img_urls = get_img_urls(event.message_obj)
-        message_text = get_message_text(event.message_obj)
-        img_buffer = None
-        if img_urls:
-            img_buffer = await self._download_img(img_urls)
-        elif is_image_url(message_text):
-            img_buffer = await self._download_img(message_text)
-        if img_buffer:
-            self._clear_waiting_states_before_search(user_id)
-            async for result in self._perform_search(event, state["engine"], img_buffer):
-                yield result
-            event.stop_event()
-        else:
-            yield event.plain_result("请发送一张图片或图片链接")
-
-    async def _parse_initial_command(self, event: AstrMessageEvent):
-        """
-        解析初始搜索命令中的引擎名称和图片
-
-        参数:
-            event: 消息事件对象
-
-        返回:
-            tuple: (引擎名称或None, 图片缓冲区或None, 错误信息字典或None)
-                - 引擎名称: 有效的引擎名称或None
-                - 图片缓冲区: 图片数据的BytesIO对象或None
-                - 错误信息: 包含错误类型和相关信息的字典或None
-                    {
-                        'type': 'invalid_engine' | 'disabled_engine',
-                        'engine_name': 输入的引擎名称,
-                        'message': 错误提示消息
-                    }
-        """
-        example_engine = self.available_engines[0] if self.available_engines else None
-        message_text = get_message_text(event.message_obj)
-        img_urls = get_img_urls(event.message_obj)
-        parts = message_text.strip().split()
-        engine = None
-        img_buffer = None
-        error = None
-        url_from_text = None
-        if len(parts) > 1:
-            if is_image_url(parts[1]):
-                url_from_text = parts[1]
-            else:
-                potential_engine = parts[1].lower()
-                actual_engine = self._get_engine_by_name(potential_engine)
-                if actual_engine in self.available_engines:
-                    engine = actual_engine
-                elif actual_engine in ALL_ENGINES:
-                    error = {
-                        'type': 'disabled_engine',
-                        'engine_name': potential_engine,
-                        'message': f"引擎 '{potential_engine}' 已被禁用，请联系管理员在配置中启用或选择其他引擎（如{example_engine}）"
-                    }
-                else:
-                    error = {
-                        'type': 'invalid_engine',
-                        'engine_name': potential_engine,
-                        'message': f"引擎 '{potential_engine}' 不存在，请提供有效的引擎名（如{example_engine}）"
-                    }
-                if len(parts) > 2 and is_image_url(parts[2]):
-                    url_from_text = parts[2]
-        if img_urls:
-            img_buffer = await self._download_img(img_urls)
-        elif url_from_text:
-            img_buffer = await self._download_img(url_from_text)
-        return engine, img_buffer, error
-
-    async def _handle_initial_search_command(self, event: AstrMessageEvent, user_id: str):
-        """
-        处理最初 "以图搜图" 命令自动分流与预处理
-
-        参数:
-            event: 消息事件
-            user_id: 用户ID
-
-        返回:
-            yield提示或结果
-
-        异常:
-            无
-        """
-        if not self.available_engines:
-            yield event.plain_result("当前没有可用的搜索引擎，请联系管理员在配置中启用至少一个引擎")
-            event.stop_event()
-            return
-        if user_id in self.user_states:
-            del self.user_states[user_id]
-        engine, img_buffer, error = await self._parse_initial_command(event)
-        if error:
-            state = {
-                "step": "waiting_both",
-                "timestamp": time.time(),
-                "preloaded_img": img_buffer,
-                "engine": None
-            }
-            if error['type'] == 'invalid_engine':
-                state["invalid_attempts"] = 1  
-            self.user_states[user_id] = state
-            yield event.plain_result(error['message'])
-            async for result in self._send_engine_prompt(event, state):
-                yield result
-            event.stop_event()
-            return
-        if engine and img_buffer:
-            self._clear_waiting_states_before_search(user_id)
-            try:
-                async for result in self._perform_search(event, engine, img_buffer):
-                    yield result
-            except Exception:
-                yield event.plain_result("搜索失败，请重试")
-            event.stop_event()
-            return
-        state = {
-            "step": "waiting_both",
-            "timestamp": time.time(),
-            "preloaded_img": img_buffer,
-            "engine": engine
+        results = await self._run_engines(engines, image_bytes=image_bytes)
+        payload = {
+            "status": "ok" if any(r.status == "ok" for r in results) else "no_match",
+            "results": [r.to_dict() for r in results],
+            "web_search_note": WEB_VISUAL_SEARCH_HINT,
         }
-        self.user_states[user_id] = state
-        async for result in self._send_engine_prompt(event, state):
-            yield result
-        event.stop_event()
-
-    @filter.event_message_type(filter.EventMessageType.ALL)
-    async def on_message(self, event: AstrMessageEvent):
-        """
-        插件消息收发主入口，处理各种状态下用户输入分发
-
-        参数:
-            event: AstrMessageEvent事件对象
-
-        返回:
-            yield响应内容
-
-        异常:
-            无
-        """
-        user_id = event.get_sender_id()
-        message_text = get_message_text(event.message_obj)
-        # 检查是否以任意一个触发关键词开头
-        if any(message_text.strip().startswith(keyword) for keyword in self.trigger_keywords):
-            async for result in self._handle_initial_search_command(event, user_id):
-                yield result
-            return
-        state = self.user_states.get(user_id)
-        if not state:
-            return
-        if state.get("step") == "waiting_text_confirm" and time.time() - state["timestamp"] > self.text_confirm_timeout:
-            del self.user_states[user_id]
-            event.stop_event()
-            return
-        if time.time() - state["timestamp"] > self.search_params_timeout:
-            async for result in self._handle_timeout(event, user_id):
-                yield result
-            return
-        handler = self.state_handlers.get(state.get("step"))
-        if handler:
-            async for result in handler(event, state, user_id):
-                yield result
+        return json.dumps(payload, ensure_ascii=False, indent=2)

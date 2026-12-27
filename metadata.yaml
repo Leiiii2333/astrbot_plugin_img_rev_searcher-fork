@@ -1,5 +1,8 @@
-name: "astrbot_plugin_img_rev_searcher"
-author: "drdon1234"
-description: "图片反搜项目，以图搜图，找出处"
-version: "3.4"
-repo: "https://github.com/drdon1234/astrbot_plugin_img_rev_searcher"
+name: astrbot_plugin_img_rev_searcher
+display_name: 精简以图搜图
+short_desc: 基于异步 httpx 的 SauceNAO + AnimeTrace 精简以图搜图插件。
+desc: 精简重构版以图搜图插件（v4.0.0），仅保留稳定的异步 SauceNAO（插画出处）与 AnimeTrace（动漫角色识别）引擎，移除易失效的网页爬虫并支持代理配置；通用网页搜图建议配合 Playwright MCP 使用。
+author: Minec
+repo: "https://github.com/Leiiii2333/astrbot_plugin_img_rev_searcher-fork"
+version: v4.0.0
+astrbot_version: ">=4.26,<5"
